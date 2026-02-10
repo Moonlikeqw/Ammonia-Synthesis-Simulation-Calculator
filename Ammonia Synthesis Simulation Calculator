@@ -1,0 +1,798 @@
+#include <iostream>
+#include <cmath>
+#include <vector>
+#include <map>
+#include <iomanip>
+#include <sstream>
+#include <fstream>
+#include <algorithm>
+#include <numeric>
+
+using namespace std;
+
+
+
+struct ProcessStage {
+    string name;
+    double conversion;
+    double yield;
+    double energy_consumed;
+    double cost;
+    vector<double> composition;
+};
+
+
+
+const double R = 8.314462618;
+const double R_atm = 0.082057366080959;
+const double STANDARD_PRESSURE = 101325.0;
+const double STANDARD_TEMPERATURE = 298.15;
+
+
+struct ThermodynamicData {
+    double formation_enthalpy;
+    double formation_entropy;
+    double heat_capacity_a, heat_capacity_b, heat_capacity_c, heat_capacity_d;
+    double critical_temperature;
+    double critical_pressure;
+    double acentric_factor;
+    double molecular_weight;
+};
+
+map<string, ThermodynamicData> substances = {
+    {"N2", {0.0, 191.61, 28.90, -0.001571, 8.08e-6, -2.87e-9, 126.2, 3.39e6, 0.037, 28.0134}},
+    {"H2", {0.0, 130.68, 27.28, 0.00326, 0.0005, -0.00000076, 33.18, 1.30e6, -0.22, 2.01588}},
+    {"NH3", {-46.11, 192.45, 29.75, 0.0251, -0.000015, 3.21e-8, 405.5, 11.28e6, 0.25, 17.0306}},
+    {"CH4", {-74.81, 186.25, 19.25, 0.05213, 1.197e-5, -1.132e-8, 190.6, 4.60e6, 0.011, 16.043}},
+    {"H2O", {-241.83, 188.84, 32.24, 0.001924, 1.055e-5, -3.596e-9, 647.3, 22.06e6, 0.344, 18.015}},
+    {"CO", {-110.53, 197.66, 28.16, 0.001675, 5.372e-6, -2.222e-9, 132.9, 3.50e6, 0.066, 28.010}},
+    {"CO2", {-393.51, 213.79, 22.26, 0.05979, -3.501e-5, 7.47e-9, 304.2, 7.38e6, 0.225, 44.010}}
+};
+
+
+struct CatalystData {
+    string name;
+    double activity;
+    double lifetime;
+    double cost_per_kg;
+    double density;
+    double specific_area;
+};
+
+
+
+class AmmoniaSynthesisCalculator {
+private:
+
+    double feed_N2_flow;
+    double feed_H2_flow;
+    double temperature;
+    double pressure;
+    double reactor_volume;
+    double catalyst_mass;
+    double space_velocity;
+
+    CatalystData catalyst;
+    vector<ProcessStage> stages;
+    double total_ammonia_production;
+
+    // Вспомогательные методы
+    double calculateCp(double T, const ThermodynamicData& data) {
+        return data.heat_capacity_a * 1000 +
+               data.heat_capacity_b * T +
+               data.heat_capacity_c * pow(T, 2) +
+               data.heat_capacity_d * pow(T, 3);
+    }
+
+    double calculateReactionHeat(double T) {
+        double dH_298 = 2 * substances["NH3"].formation_enthalpy -
+                       substances["N2"].formation_enthalpy -
+                       3 * substances["H2"].formation_enthalpy;
+        dH_298 *= 1000; // кДж → Дж
+
+        double integral = 0;
+        double dT = 10.0;
+        for (double t = 298.15; t <= T; t += dT) {
+            double Cp_NH3 = calculateCp(t, substances["NH3"]);
+            double Cp_N2 = calculateCp(t, substances["N2"]);
+            double Cp_H2 = calculateCp(t, substances["H2"]);
+            double delta_Cp = 2 * Cp_NH3 - Cp_N2 - 3 * Cp_H2;
+            integral += delta_Cp * dT;
+        }
+
+        return (dH_298 + integral) / 1000.0;
+    }
+
+    double calculateEquilibriumConstant(double T) {
+        double A = 2073.8;
+        double B = -2.994;
+
+        if (T > 400 && T < 800) {
+            A = 3991.1;
+            B = -10.553;
+        }
+
+        double logKp = A/T + B;
+        return pow(10, logKp);
+    }
+
+    void printStep(int step, const string& description,
+                   const string& formula, const string& calculation,
+                   const string& result) {
+        cout << "\n┌─────────────────────────────────────────────────────┐" << endl;
+        cout << "│ Этап " << step << ": " << setw(40) << left << description << "│" << endl;
+        cout << "├─────────────────────────────────────────────────────┤" << endl;
+        cout << "│ Формула: " << setw(45) << left << formula << "│" << endl;
+        cout << "│ Расчет:  " << setw(45) << left << calculation << "│" << endl;
+        cout << "│ Результат:" << setw(44) << left << result << "│" << endl;
+        cout << "└─────────────────────────────────────────────────────┘" << endl;
+    }
+
+public:
+    AmmoniaSynthesisCalculator() {
+        feed_N2_flow = 1000.0;
+        feed_H2_flow = 3000.0;
+        temperature = 723.15;
+        pressure = 200e5;
+        reactor_volume = 10.0;
+        catalyst_mass = 5000.0;
+        total_ammonia_production = 0.0;
+
+        catalyst = {"Fe3O4 промотированный K2O, Al2O3, CaO",
+                   0.85, 20000, 50.0, 2200, 15.0};
+    }
+
+
+    const vector<ProcessStage>& getStages() const {
+        return stages;
+    }
+
+    double getAmmoniaProduction() const {
+        return total_ammonia_production;
+    }
+
+
+    ProcessStage steamReforming() {
+        ProcessStage stage;
+        stage.name = "Паровой риформинг метана";
+
+        double CH4_flow = feed_H2_flow / 4.0;
+        double steam_flow = CH4_flow * 1.5;
+
+        double CH4_conversion = 0.85;
+        double H2_yield = CH4_flow * CH4_conversion * 3.0;
+
+        double delta_H = 206.0;
+        double reaction_heat = CH4_flow * CH4_conversion * delta_H;
+
+        printStep(1, "Паровой риформинг метана",
+                 "CH₄ + H₂O → CO + 3H₂ (ΔH = +206 кДж/моль)",
+                 "Исходный поток: " + to_string(static_cast<int>(CH4_flow)) + " моль/ч CH₄, " +
+                 to_string(static_cast<int>(steam_flow)) + " моль/ч H₂O",
+                 "Выход H₂: " + to_string(static_cast<int>(H2_yield)) + " моль/ч, " +
+                 "Расход тепла: " + to_string(static_cast<int>(reaction_heat/1000)) + " МДж/ч");
+
+        stage.conversion = CH4_conversion * 100;
+        stage.yield = H2_yield;
+        stage.energy_consumed = reaction_heat / 3600.0;
+        stage.composition = {H2_yield, 0, CH4_flow * (1 - CH4_conversion),
+                           CH4_flow * CH4_conversion, steam_flow * 0.1};
+
+        return stage;
+    }
+
+    ProcessStage waterGasShift() {
+        ProcessStage stage;
+        stage.name = "Конверсия оксида углерода";
+
+        double CO_input = 250.0;
+        double H2O_input = 375.0;
+
+        double shift_conversion = 0.95;
+        double CO_converted = CO_input * shift_conversion;
+        double H2_produced = CO_converted;
+
+        double delta_H_shift = -41.0;
+        double heat_released = CO_converted * (-delta_H_shift);
+
+        printStep(2, "Конверсия оксида углерода",
+                 "CO + H₂O ↔ CO₂ + H₂ (ΔH = -41 кДж/моль)",
+                 "Вход: " + to_string(static_cast<int>(CO_input)) + " моль/ч CO, Конверсия: " +
+                 to_string(static_cast<int>(shift_conversion * 100)) + "%",
+                 "Произведено H₂: " + to_string(static_cast<int>(H2_produced)) + " моль/ч, " +
+                 "Выделено тепла: " + to_string(static_cast<int>(heat_released/1000)) + " МДж/ч");
+
+        stage.conversion = shift_conversion * 100;
+        stage.yield = H2_produced;
+        stage.energy_consumed = -heat_released / 3600.0;
+        stage.composition = {H2_produced, 0, 0, CO_input * (1 - shift_conversion),
+                           12.5, H2O_input - CO_converted};
+
+        return stage;
+    }
+
+    ProcessStage CO2Removal() {
+        ProcessStage stage;
+        stage.name = "Очистка от диоксида углерода";
+
+        double CO2_input = 237.5;
+
+        double removal_efficiency = 0.995;
+        double CO2_removed = CO2_input * removal_efficiency;
+        double regeneration_energy = CO2_removed * 44.01 / 1000.0 * 2.0 * 1000;
+
+        printStep(3, "Очистка от CO₂ (абсорбция MEA)",
+                 "CO₂ + 2RNH₂ ↔ RNH₃⁺ + RNHCOO⁻",
+                 "Вход CO₂: " + to_string(static_cast<int>(CO2_input)) + " моль/ч, Эффективность: " +
+                 to_string(removal_efficiency * 100) + "%",
+                 "Удалено CO₂: " + to_string(static_cast<int>(CO2_removed)) + " моль/ч, " +
+                 "Энергия регенерации: " + to_string(static_cast<int>(regeneration_energy/1000)) + " МДж/ч");
+
+        stage.conversion = removal_efficiency * 100;
+        stage.yield = CO2_removed;
+        stage.energy_consumed = regeneration_energy / 3600.0;
+        stage.composition = {3000.0, 1.1875, 12.5};
+
+        return stage;
+    }
+
+    ProcessStage methanation() {
+        ProcessStage stage;
+        stage.name = "Метанирование остаточных оксидов углерода";
+
+        double CO_input = 12.5;
+        double CO2_input = 1.1875;
+
+        double methanation_conversion = 0.99;
+        double CO_converted = CO_input * methanation_conversion;
+        double CO2_converted = CO2_input * methanation_conversion;
+
+        double H2_consumed = CO_converted * 3 + CO2_converted * 4;
+        double CH4_produced = CO_converted + CO2_converted;
+
+        double delta_H_CO = -206.0;
+        double delta_H_CO2 = -165.0;
+        double heat_released = CO_converted * (-delta_H_CO) + CO2_converted * (-delta_H_CO2);
+
+        printStep(4, "Метанирование CO/CO₂",
+                 "CO + 3H₂ → CH₄ + H₂O, CO₂ + 4H₂ → CH₄ + 2H₂O",
+                 "Вход: " + to_string(static_cast<int>(CO_input)) + " моль/ч CO, " +
+                 to_string(CO2_input) + " моль/ч CO₂",
+                 "Потреблено H₂: " + to_string(static_cast<int>(H2_consumed)) + " моль/ч, " +
+                 "Выделено тепла: " + to_string(static_cast<int>(heat_released/1000)) + " МДж/ч");
+
+        stage.conversion = methanation_conversion * 100;
+        stage.yield = CH4_produced;
+        stage.energy_consumed = -heat_released / 3600.0;
+        stage.composition = {3000.0 - H2_consumed, 0, 0, CH4_produced};
+
+        return stage;
+    }
+
+    ProcessStage compression() {
+        ProcessStage stage;
+        stage.name = "Сжатие синтез-газа";
+
+        double total_gas_flow = feed_N2_flow + feed_H2_flow;
+        double P1 = 30e5;
+        double P2 = pressure;
+
+        double gamma = 1.4;
+        double n = gamma;
+        double T1 = 313.15;
+        double T2 = T1 * pow(P2/P1, (n-1)/n);
+
+        double work = (n/(n-1)) * R * T1 * total_gas_flow *
+                     (pow(P2/P1, (n-1)/n) - 1);
+        double compressor_efficiency = 0.75;
+        double actual_work = work / compressor_efficiency;
+
+        printStep(5, "Сжатие синтез-газа",
+                 "T₂ = T₁ × (P₂/P₁)^((γ-1)/γ), W = (n/(n-1)) × R × T₁ × ṅ × ((P₂/P₁)^((n-1)/n) - 1)",
+                 "P₁ = " + to_string(static_cast<int>(P1/1e5)) + " бар → P₂ = " + to_string(static_cast<int>(P2/1e5)) +
+                 " бар, T₁ = " + to_string(static_cast<int>(T1-273.15)) + "°C",
+                 "T₂ = " + to_string(static_cast<int>(T2-273.15)) + "°C, Работа сжатия: " +
+                 to_string(static_cast<int>(actual_work/3.6e6)) + " кВт·ч");
+
+        stage.conversion = 100;
+        stage.yield = total_gas_flow;
+        stage.energy_consumed = actual_work / 3.6e6;
+        stage.composition = {feed_H2_flow, feed_N2_flow, 0, 0};
+
+        return stage;
+    }
+
+    ProcessStage ammoniaSynthesis() {
+        ProcessStage stage;
+        stage.name = "Синтез аммиака в реакторе";
+
+        double total_pressure = pressure;
+        double H2_frac = feed_H2_flow / (feed_H2_flow + feed_N2_flow);
+        double N2_frac = feed_N2_flow / (feed_H2_flow + feed_N2_flow);
+
+        double Kp = calculateEquilibriumConstant(temperature);
+
+        double conversion = 0.15;
+        double tolerance = 1e-6;
+
+        for (int i = 0; i < 1000; i++) {
+            double total_moles_after = (feed_N2_flow + feed_H2_flow) -
+                                      2 * conversion * feed_N2_flow;
+
+            double P_N2 = total_pressure * (feed_N2_flow * (1 - conversion)) / total_moles_after;
+            double P_H2 = total_pressure * (feed_H2_flow - 3 * conversion * feed_N2_flow) / total_moles_after;
+            double P_NH3 = total_pressure * (2 * conversion * feed_N2_flow) / total_moles_after;
+
+            double Kp_calculated = (P_NH3 * P_NH3) / (P_N2 * P_H2 * P_H2 * P_H2);
+
+            if (abs(Kp_calculated - Kp) / Kp < tolerance) {
+                break;
+            }
+
+            if (Kp_calculated < Kp) {
+                conversion += 0.001;
+            } else {
+                conversion -= 0.001;
+            }
+
+            conversion = max(0.0, min(0.5, conversion));
+        }
+
+        double NH3_produced = 2 * conversion * feed_N2_flow;
+        double reaction_heat = calculateReactionHeat(temperature);
+        double total_heat = NH3_produced * reaction_heat / 2.0;
+
+        printStep(6, "Синтез аммиака (реактор)",
+                 "N₂ + 3H₂ ↔ 2NH₃, Kp = P_NH₃²/(P_N₂ × P_H₂³)",
+                 "T = " + to_string(static_cast<int>(temperature-273.15)) + "°C, P = " +
+                 to_string(static_cast<int>(pressure/1e5)) + " бар",
+                 "Конверсия: " + to_string(static_cast<int>(conversion*100)) + "%, Выход NH₃: " +
+                 to_string(static_cast<int>(NH3_produced)) + " моль/ч (" +
+                 to_string(NH3_produced*0.01703/1000) + " т/ч)");
+
+        stage.conversion = conversion * 100;
+        stage.yield = NH3_produced;
+        stage.energy_consumed = total_heat / 3600.0;
+        stage.composition = {feed_H2_flow - 3 * conversion * feed_N2_flow,
+                           feed_N2_flow * (1 - conversion),
+                           NH3_produced};
+
+        return stage;
+    }
+
+    ProcessStage coolingSeparation() {
+        ProcessStage stage;
+        stage.name = "Охлаждение и сепарация аммиака";
+
+        double NH3_input = 300.0;
+        double H2_input = 2550.0;
+        double N2_input = 850.0;
+
+        double condensation_temp = 240.0;
+        double separation_efficiency = 0.98;
+
+        double NH3_liquid = NH3_input * separation_efficiency;
+        double NH3_gas = NH3_input * (1 - separation_efficiency);
+
+        double condensation_heat = NH3_liquid * 23.35;
+        double gas_cooling_heat = (H2_input + N2_input + NH3_gas) *
+                                30.0 * (temperature - condensation_temp);
+
+
+        total_ammonia_production = NH3_liquid;
+
+        printStep(7, "Охлаждение и сепарация",
+                 "NH₃(г) → NH₃(ж), ΔH_конд = -23.35 кДж/моль",
+                 "Температура конденсации: " + to_string(static_cast<int>(condensation_temp-273.15)) +
+                 "°C, Эффективность: " + to_string(static_cast<int>(separation_efficiency*100)) + "%",
+                 "Сконденсировано NH₃: " + to_string(static_cast<int>(NH3_liquid)) + " моль/ч (" +
+                 to_string(NH3_liquid*0.01703) + " кг/ч)");
+
+        stage.conversion = separation_efficiency * 100;
+        stage.yield = NH3_liquid;
+        stage.energy_consumed = (condensation_heat + gas_cooling_heat) / 3600.0;
+        stage.composition = {H2_input, N2_input, NH3_gas, NH3_liquid};
+
+        return stage;
+    }
+
+    ProcessStage recirculation() {
+        ProcessStage stage;
+        stage.name = "Рециркуляция непрореагировавших газов";
+
+        double H2_recycle = 2550.0;
+        double N2_recycle = 850.0;
+
+        double H2_to_reactor = H2_recycle + feed_H2_flow * 0.05;
+        double N2_to_reactor = N2_recycle + feed_N2_flow * 0.05;
+
+        double recycle_compression_work = (H2_recycle + N2_recycle) *
+                                         R * 313.15 * log(pressure/30e5) / 0.75;
+
+        printStep(8, "Рециркуляция газа",
+                 "Рециркуляционное отношение: R = F_рецикл / F_свежий",
+                 "Непрореагировало: H₂ = " + to_string(static_cast<int>(H2_recycle)) +
+                 " моль/ч, N₂ = " + to_string(static_cast<int>(N2_recycle)) + " моль/ч",
+                 "Рециркуляция: " + to_string(static_cast<int>((H2_recycle+N2_recycle)/(feed_H2_flow+feed_N2_flow)*100)) +
+                 "%, Работа сжатия: " + to_string(static_cast<int>(recycle_compression_work/3.6e6)) + " кВт·ч");
+
+        stage.conversion = 100;
+        stage.yield = H2_to_reactor + N2_to_reactor;
+        stage.energy_consumed = recycle_compression_work / 3.6e6;
+        stage.composition = {H2_to_reactor, N2_to_reactor, 0};
+
+        return stage;
+    }
+
+
+    void calculateHeatBalance() {
+        cout << "\n══════════════════════════════════════════════════════════════" << endl;
+        cout << "                 ТЕПЛОВОЙ БАЛАНС ПРОЦЕССА                     " << endl;
+        cout << "══════════════════════════════════════════════════════════════" << endl;
+
+        if (stages.size() < 8) {
+            cout << "Недостаточно данных для расчета теплового баланса!" << endl;
+            return;
+        }
+
+        double reforming_heat = stages[0].energy_consumed * 3600;
+        double shift_heat = -stages[1].energy_consumed * 3600;
+        double condensation_heat = stages[6].energy_consumed * 3600;
+        double reaction_heat = stages[5].energy_consumed * 3600;
+
+        double total_heat_input = reforming_heat;
+        double total_heat_output = reaction_heat + shift_heat + condensation_heat;
+
+        cout << fixed << setprecision(1);
+        cout << "\nПриход тепла:" << endl;
+        cout << "  Тепло реакции синтеза NH₃:   " << setw(10) << reaction_heat/1e6 << " ГДж/ч" << endl;
+        cout << "  Тепло конверсии СО:          " << setw(10) << shift_heat/1e6 << " ГДж/ч" << endl;
+        cout << "  Итого приход:                " << setw(10) << total_heat_output/1e6 << " ГДж/ч" << endl;
+
+        cout << "\nРасход тепла:" << endl;
+        cout << "  Риформинг метана:            " << setw(10) << reforming_heat/1e6 << " ГДж/ч" << endl;
+        cout << "  Конденсация NH₃:             " << setw(10) << condensation_heat/1e6 << " ГДж/ч" << endl;
+        cout << "  Итого расход:                " << setw(10) << total_heat_input/1e6 << " ГДж/ч" << endl;
+
+        double balance = total_heat_output - total_heat_input;
+        cout << "\nТепловой баланс: " << balance/1e6 << " ГДж/ч" << endl;
+
+        if (balance > 0) {
+            cout << "Процесс экзотермический, требуется отвод "
+                 << balance/1e6 << " ГДж/ч" << endl;
+        } else {
+            cout << "Процесс эндотермический, требуется подвод "
+                 << -balance/1e6 << " ГДж/ч" << endl;
+        }
+
+
+        double compression_energy = stages[4].energy_consumed;
+        double regeneration_energy = stages[2].energy_consumed;
+        double recycle_energy = stages[7].energy_consumed;
+        double total_energy = compression_energy + regeneration_energy + recycle_energy;
+
+        cout << "\nЭнергозатраты:" << endl;
+        cout << "  Сжатие газа:                 " << setw(10) << compression_energy << " МВт" << endl;
+        cout << "  Регенерация абсорбента CO₂:  " << setw(10) << regeneration_energy << " МВт" << endl;
+        cout << "  Рециркуляция:                " << setw(10) << recycle_energy << " МВт" << endl;
+        cout << "  Итого:                       " << setw(10) << total_energy << " МВт" << endl;
+    }
+
+    void calculateEconomics() {
+        cout << "\n══════════════════════════════════════════════════════════════" << endl;
+        cout << "                ЭКОНОМИЧЕСКИЕ ПОКАЗАТЕЛИ                      " << endl;
+        cout << "══════════════════════════════════════════════════════════════" << endl;
+
+        double NH3_production_tph = total_ammonia_production * 0.01703 / 1000;
+        double natural_gas_price = 200.0;
+        double gas_consumption = (feed_H2_flow/4) * 0.0224 / 1000;
+        double raw_material_cost = gas_consumption * natural_gas_price;
+
+        double electricity_price = 0.08;
+        double total_power = (stages[2].energy_consumed +
+                            stages[4].energy_consumed +
+                            stages[7].energy_consumed) * 1000;
+        double electricity_cost = total_power * electricity_price;
+
+        double catalyst_cost_per_hour = (catalyst_mass * catalyst.cost_per_kg) /
+                                       (catalyst.lifetime * 24);
+
+        double water_cost = feed_H2_flow * 1.5 * 0.018 * 0.001 * 2.0;
+        double chemicals_cost = raw_material_cost * 0.05;
+        double total_opex = raw_material_cost + electricity_cost +
+                          catalyst_cost_per_hour + water_cost + chemicals_cost;
+
+        double production_cost_per_ton = total_opex / NH3_production_tph;
+        double ammonia_price = 500.0;
+        double profit_per_hour = NH3_production_tph * (ammonia_price - production_cost_per_ton);
+
+        cout << fixed << setprecision(2);
+        cout << "\nПроизводственные показатели:" << endl;
+        cout << "  Производительность:          " << setw(10) << NH3_production_tph << " т/ч" << endl;
+
+        cout << "\nОперационные расходы (OPEX):" << endl;
+        cout << "  Сырьё (природный газ):       " << setw(10) << raw_material_cost << " $/ч" << endl;
+        cout << "  Электроэнергия:              " << setw(10) << electricity_cost << " $/ч" << endl;
+        cout << "  Катализатор:                 " << setw(10) << catalyst_cost_per_hour << " $/ч" << endl;
+        cout << "  Итого OPEX:                  " << setw(10) << total_opex << " $/ч" << endl;
+        cout << "  Себестоимость производства:  " << setw(10) << production_cost_per_ton << " $/т" << endl;
+
+        cout << "\nЭкономические показатели:" << endl;
+        cout << "  Цена аммиака:                " << setw(10) << ammonia_price << " $/т" << endl;
+        cout << "  Прибыль:                     " << setw(10) << profit_per_hour << " $/ч" << endl;
+        cout << "  Рентабельность:              " << setw(10) <<
+                (profit_per_hour / total_opex * 100) << " %" << endl;
+    }
+
+
+    void runCompleteCalculation() {
+        cout << "══════════════════════════════════════════════════════════════" << endl;
+        cout << "        РАСЧЁТ ПРОЦЕССА СИНТЕЗА АММИАКА ПО МЕТОДУ ГАБЕРА-БОША" << endl;
+        cout << "══════════════════════════════════════════════════════════════\n" << endl;
+
+        cout << "Исходные параметры:" << endl;
+        cout << "  Поток N₂:     " << feed_N2_flow << " моль/ч" << endl;
+        cout << "  Поток H₂:     " << feed_H2_flow << " моль/ч" << endl;
+        cout << "  Температура:  " << temperature-273.15 << " °C" << endl;
+        cout << "  Давление:     " << pressure/1e5 << " бар" << endl;
+        cout << "  Объём реактора: " << reactor_volume << " м³" << endl;
+        cout << "  Катализатор:  " << catalyst.name << endl;
+        cout << "  Активность катализатора: " << catalyst.activity*100 << " %\n" << endl;
+
+
+        stages.clear();
+
+
+        stages.push_back(steamReforming());
+        stages.push_back(waterGasShift());
+        stages.push_back(CO2Removal());
+        stages.push_back(methanation());
+        stages.push_back(compression());
+        stages.push_back(ammoniaSynthesis());
+        stages.push_back(coolingSeparation());
+        stages.push_back(recirculation());
+
+
+        cout << "\n══════════════════════════════════════════════════════════════" << endl;
+        cout << "                   СВОДНЫЕ РЕЗУЛЬТАТЫ                         " << endl;
+        cout << "══════════════════════════════════════════════════════════════" << endl;
+
+        cout << "\nЭтапы процесса и их эффективность:" << endl;
+        cout << "┌─────┬─────────────────────────────┬────────────┬──────────────┐" << endl;
+        cout << "│ №   │ Этап процесса               │ Конверсия, │ Выход,       │" << endl;
+        cout << "│     │                             │     %      │ моль/ч       │" << endl;
+        cout << "├─────┼─────────────────────────────┼────────────┼──────────────┤" << endl;
+
+        for (size_t i = 0; i < stages.size(); i++) {
+            if (stages[i].yield > 0) {
+                string name = stages[i].name;
+                if (name.length() > 27) name = name.substr(0, 24) + "...";
+
+                cout << "│ " << setw(3) << i+1 << " │ "
+                     << setw(27) << left << name << " │ "
+                     << setw(10) << fixed << setprecision(1) << stages[i].conversion << " │ "
+                     << setw(12) << fixed << setprecision(0) << stages[i].yield << " │" << endl;
+            }
+        }
+        cout << "└─────┴─────────────────────────────┴────────────┴──────────────┘" << endl;
+
+        cout << "\nКонечный продукт:" << endl;
+        cout << fixed << setprecision(3);
+        cout << "  Аммиак жидкий:          " << total_ammonia_production * 0.01703 / 1000 << " т/ч" << endl;
+        cout << "  Аммиак жидкий:          " << total_ammonia_production * 0.01703 * 24 / 1000 << " т/сутки" << endl;
+        cout << "  Годовое производство:   " << total_ammonia_production * 0.01703 * 24 * 330 / 1000 << " т/год" << endl;
+
+
+        calculateHeatBalance();
+        calculateEconomics();
+    }
+
+
+    void setParameters(double n2_flow, double h2_flow, double temp, double press,
+                      double reactor_vol, double cat_mass) {
+        feed_N2_flow = n2_flow;
+        feed_H2_flow = h2_flow;
+        temperature = temp + 273.15;
+        pressure = press * 1e5;
+        reactor_volume = reactor_vol;
+        catalyst_mass = cat_mass;
+    }
+
+
+    void exportResultsToFile(const string& filename) {
+        ofstream file(filename);
+        if (!file.is_open()) {
+            cout << "Ошибка создания файла!" << endl;
+            return;
+        }
+
+        file << "Отчёт по производству аммиака\n";
+        file << "=================================\n\n";
+
+        file << "Исходные параметры:\n";
+        file << "  Поток N₂: " << feed_N2_flow << " моль/ч\n";
+        file << "  Поток H₂: " << feed_H2_flow << " моль/ч\n";
+        file << "  Температура: " << temperature-273.15 << " °C\n";
+        file << "  Давление: " << pressure/1e5 << " бар\n";
+        file << "  Объём реактора: " << reactor_volume << " м³\n";
+        file << "  Катализатор: " << catalyst.name << "\n\n";
+
+        file << "Этапы процесса:\n";
+        file << "┌─────┬─────────────────────────────┬────────────┬──────────────┐\n";
+        file << "│ №   │ Этап процесса               │ Конверсия, │ Выход,       │\n";
+        file << "│     │                             │     %      │ моль/ч       │\n";
+        file << "├─────┼─────────────────────────────┼────────────┼──────────────┤\n";
+
+        for (size_t i = 0; i < stages.size(); i++) {
+            if (stages[i].yield > 0) {
+                string name = stages[i].name;
+                if (name.length() > 27) name = name.substr(0, 24) + "...";
+
+                file << "│ " << setw(3) << i+1 << " │ "
+                     << setw(27) << left << name << " │ "
+                     << setw(10) << fixed << setprecision(1) << stages[i].conversion << " │ "
+                     << setw(12) << fixed << setprecision(0) << stages[i].yield << " │\n";
+            }
+        }
+
+        file << "└─────┴─────────────────────────────┴────────────┴──────────────┘\n\n";
+
+        file << fixed << setprecision(3);
+        file << "Производство аммиака:\n";
+        file << "  Аммиак жидкий:          " << total_ammonia_production * 0.01703 / 1000 << " т/ч\n";
+        file << "  Аммиак жидкий:          " << total_ammonia_production * 0.01703 * 24 / 1000 << " т/сутки\n";
+        file << "  Годовое производство:   " << total_ammonia_production * 0.01703 * 24 * 330 / 1000 << " т/год\n";
+
+        file.close();
+        cout << "\nРезультаты сохранены в файл '" << filename << "'\n";
+    }
+};
+
+
+
+void exportToFile(const AmmoniaSynthesisCalculator& calculator, const string& filename = "ammonia_report.txt") {
+
+    AmmoniaSynthesisCalculator tempCalc = calculator;
+    tempCalc.exportResultsToFile(filename);
+}
+
+void exportDetailedReport(const AmmoniaSynthesisCalculator& calculator, const string& filename = "detailed_report.txt") {
+    ofstream file(filename);
+    if (!file.is_open()) {
+        cout << "Ошибка создания файла!" << endl;
+        return;
+    }
+
+    const vector<ProcessStage>& stages = calculator.getStages();
+    double ammonia_production = calculator.getAmmoniaProduction();
+
+    file << "Детальный отчёт по производству аммиака\n";
+    file << "===========================================\n\n";
+
+    file << "Все этапы производства:\n";
+    for (size_t i = 0; i < stages.size(); i++) {
+        file << "\n" << i+1 << ". " << stages[i].name << ":\n";
+        file << "   Конверсия: " << stages[i].conversion << " %\n";
+        file << "   Выход: " << stages[i].yield << " моль/ч\n";
+        file << "   Энергозатраты: " << stages[i].energy_consumed << " кВт·ч\n";
+
+        if (!stages[i].composition.empty()) {
+            file << "   Состав потока: ";
+            for (size_t j = 0; j < stages[i].composition.size(); j++) {
+                file << stages[i].composition[j];
+                if (j < stages[i].composition.size() - 1) file << ", ";
+            }
+            file << "\n";
+        }
+    }
+
+    file << "\n===========================================\n";
+    file << "Итоговое производство аммиака:\n";
+    file << fixed << setprecision(2);
+    file << "  " << ammonia_production << " моль/ч\n";
+    file << "  " << ammonia_production * 0.01703 / 1000 << " т/ч\n";
+    file << "  " << ammonia_production * 0.01703 * 24 / 1000 << " т/сутки\n";
+    file << "  " << ammonia_production * 0.01703 * 24 * 330 / 1000 << " т/год\n";
+
+    file.close();
+    cout << "\nДетальный отчёт сохранён в файл '" << filename << "'\n";
+}
+
+
+
+void displayMainMenu() {
+    cout << "\n╔══════════════════════════════════════════════════════════════╗" << endl;
+    cout << "║          КАЛЬКУЛЯТОР ПРОИЗВОДСТВА АММИАКА                    ║" << endl;
+    cout << "╠══════════════════════════════════════════════════════════════╣" << endl;
+    cout << "║ 1. Стандартный расчёт (1000 моль/ч N₂)                       ║" << endl;
+    cout << "║ 2. Ввод пользовательских параметров                          ║" << endl;
+    cout << "║ 3. Экспорт результатов в файл                                ║" << endl;
+    cout << "║ 4. Экспорт детального отчёта                                 ║" << endl;
+    cout << "║ 5. Выход                                                     ║" << endl;
+    cout << "╚══════════════════════════════════════════════════════════════╝" << endl;
+    cout << "Выберите действие (1-5): ";
+}
+
+void userInputParameters(AmmoniaSynthesisCalculator& calc) {
+    double n2_flow, temp, press, reactor_vol, cat_mass;
+    double ratio;
+
+    cout << "\nВведите параметры процесса:" << endl;
+    cout << "1. Поток азота N₂ (моль/ч): ";
+    cin >> n2_flow;
+    cout << "2. Соотношение H₂:N₂ (рекомендуется 3): ";
+    cin >> ratio;
+
+    cout << "3. Температура синтеза (°C, обычно 400-500): ";
+    cin >> temp;
+    cout << "4. Давление синтеза (бар, обычно 150-300): ";
+    cin >> press;
+    cout << "5. Объём реактора (м³): ";
+    cin >> reactor_vol;
+    cout << "6. Масса катализатора (кг): ";
+    cin >> cat_mass;
+
+    double h2_flow = n2_flow * ratio;
+    calc.setParameters(n2_flow, h2_flow, temp, press, reactor_vol, cat_mass);
+}
+
+
+
+int main() {
+    AmmoniaSynthesisCalculator calculator;
+    int choice;
+
+    setlocale(LC_ALL, "Russian");
+
+    cout << "══════════════════════════════════════════════════════════════" << endl;
+    cout << "   ПРОМЫШЛЕННЫЙ КАЛЬКУЛЯТОР ПРОЦЕССА СИНТЕЗА АММИАКА          " << endl;
+    cout << "         (Процесс Габера-Боша с полным технологическим циклом)" << endl;
+    cout << "══════════════════════════════════════════════════════════════\n" << endl;
+
+    bool calculation_done = false;
+
+    do {
+        displayMainMenu();
+        cin >> choice;
+
+        switch(choice) {
+            case 1:
+                calculator.runCompleteCalculation();
+                calculation_done = true;
+                break;
+            case 2:
+                userInputParameters(calculator);
+                calculator.runCompleteCalculation();
+                calculation_done = true;
+                break;
+            case 3:
+                if (calculation_done) {
+                    calculator.exportResultsToFile("ammonia_production.txt");
+                } else {
+                    cout << "Сначала выполните расчёт!" << endl;
+                }
+                break;
+            case 4:
+                if (calculation_done) {
+                    exportDetailedReport(calculator, "ammonia_detailed_report.txt");
+                } else {
+                    cout << "Сначала выполните расчёт!" << endl;
+                }
+                break;
+            case 5:
+                cout << "Выход из программы. До свидания!" << endl;
+                break;
+            default:
+                cout << "Неверный выбор. Попробуйте снова." << endl;
+        }
+
+        if (choice != 5) {
+            cout << "\nНажмите Enter для продолжения...";
+            cin.ignore();
+            cin.get();
+        }
+
+    } while (choice != 5);
+
+    return 0;
+}
